@@ -19,6 +19,8 @@ import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -193,6 +195,120 @@ def render(items, now, model):
     return "\n".join(L)
 
 
+# ---------------------------------------------------------------- Notion 저장
+NOTION_VERSION = os.environ.get("NOTION_VERSION", "2022-06-28")
+
+
+def _notion(method, path, token, body=None):
+    req = urllib.request.Request(
+        "https://api.notion.com/v1" + path,
+        data=json.dumps(body).encode("utf-8") if body is not None else None,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Notion-Version": NOTION_VERSION,
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Notion {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from None
+
+
+def clean_db_id(s):
+    """데이터베이스 ID 또는 주소를 넣어도 32자리 ID만 뽑아낸다."""
+    m = re.search(r"[0-9a-fA-F]{32}", s)
+    if m:
+        return m.group(0)
+    m = re.search(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", s)
+    return m.group(0).replace("-", "") if m else s.strip()
+
+
+def _rt(text, link=None):
+    t = {"content": str(text)[:1900]}
+    if link:
+        t["link"] = {"url": link}
+    return [{"type": "text", "text": t}]
+
+
+def _block(kind, text="", link=None):
+    rich = _rt(text, link) if text else []
+    inner = {"rich_text": rich}
+    if kind == "to_do":
+        inner["checked"] = False
+    return {"object": "block", "type": kind, kind: inner}
+
+
+def article_blocks(a):
+    summary = [str(s) for s in a.get("summary", [])]
+    url = a.get("url", "")
+    verdict = "보안 뉴스 맞음" if a.get("is_security_news") else "보안 뉴스 아님"
+
+    b = [_block("paragraph", f"매체: {a.get('source', '확인 불가')} / 게시일: {a.get('published', '확인 불가')}")]
+    if url.startswith("http"):
+        b.append(_block("paragraph", url, link=url))
+    b += [
+        _block("paragraph", f"AI의 적합성 판단: {verdict} — {a.get('reason', '')}"),
+        _block("heading_3", "내 요약 (원문만 읽고, AI 요약을 보기 전에 작성)"),
+        _block("paragraph"),
+        _block("heading_3", "AI 요약 (5줄 개조식)"),
+    ]
+    if len(summary) != 5:
+        b.append(_block("paragraph", f"⚠ 요약이 {len(summary)}줄이다. 5줄 규칙을 어김."))
+    b += [_block("numbered_list_item", s) for s in summary]
+
+    b.append(_block("heading_3", "관련 개념"))
+    for c in a.get("concepts", []):
+        b.append(_block("bulleted_list_item", f"{c.get('term', '')} ({c.get('source', '')}): {c.get('explanation', '')}"))
+
+    b.append(_block("heading_3", "AI가 확인 불가로 표시한 것"))
+    un = a.get("unverified") or []
+    b += [_block("bulleted_list_item", u) for u in un] if un else [_block("bulleted_list_item", "없음")]
+
+    b += [
+        _block("heading_3", "검수 (사람이 작성)"),
+        _block("to_do", "링크를 열어 실제 기사이고 보안 뉴스임을 확인"),
+        _block("to_do", "요약 5줄을 원문과 한 줄씩 대조"),
+        _block("paragraph", "오류 유형: (누락 / 왜곡 / 원문에 없는 내용 / 없음)"),
+        _block("paragraph", "오류 내용:"),
+        _block("paragraph", "판단: (채택 / 수정 / 거부)"),
+        _block("paragraph", "판단 이유:"),
+    ]
+    return b
+
+
+def push_to_notion(items, now, token, db_id):
+    """기사 1건을 데이터베이스의 한 행(페이지)으로 저장한다.
+    제목 열은 이름과 상관없이 자동 인식한다. '주제'(선택), '날짜'(날짜), '링크'(URL) 열이
+    있으면 함께 채우고, 없으면 건너뛴다."""
+    db_id = clean_db_id(db_id)
+    schema = _notion("GET", f"/databases/{db_id}", token).get("properties", {})
+    title_key = next((k for k, v in schema.items() if v.get("type") == "title"), None)
+    if not title_key:
+        raise RuntimeError("데이터베이스에 제목 열이 없습니다.")
+
+    saved = 0
+    for a in items:
+        if a.get("title") in (None, "", "해당 없음"):
+            continue
+        props = {title_key: {"title": _rt(f"[{now:%m/%d}] {a['title']}")}}
+        if a.get("theme") and schema.get("주제", {}).get("type") == "select":
+            props["주제"] = {"select": {"name": str(a["theme"]).replace(",", " ")}}
+        if schema.get("날짜", {}).get("type") == "date":
+            props["날짜"] = {"date": {"start": f"{now:%Y-%m-%d}"}}
+        if schema.get("링크", {}).get("type") == "url" and str(a.get("url", "")).startswith("http"):
+            props["링크"] = {"url": a["url"]}
+        _notion("POST", "/pages", token, {
+            "parent": {"database_id": db_id},
+            "properties": props,
+            "children": article_blocks(a),
+        })
+        saved += 1
+    return saved
+
+
 def unique_path(now):
     """같은 날 두 번 실행해도 검수 내용을 덮어쓰지 않는다."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -222,6 +338,16 @@ def main():
     path = unique_path(now)
     path.write_text(render(items, now, MODEL), encoding="utf-8")
     print(f"저장: {path}")
+
+    # 노션 저장(선택). 실패해도 md 파일은 이미 저장되어 있으므로 경고만 남긴다.
+    token = os.environ.get("NOTION_TOKEN")
+    db_id = os.environ.get("NOTION_DATABASE_ID")
+    if token and db_id:
+        try:
+            n = push_to_notion(items, now, token, db_id)
+            print(f"Notion 저장 완료: {n}건")
+        except Exception as e:
+            print(f"::warning::Notion 저장 실패: {e}")
 
 
 if __name__ == "__main__":
