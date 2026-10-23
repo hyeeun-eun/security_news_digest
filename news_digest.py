@@ -34,9 +34,9 @@ OUT_DIR = Path(os.environ.get("OUT_DIR", "digest"))
 # 환경변수 ALLOWED_DOMAINS 를 쉼표로 지정하면 덮어쓰고, 빈 문자열이면 제한 없음.
 DEFAULT_DOMAINS = [
     "boannews.com", "dailysecu.com", "etnews.com", "zdnet.co.kr",
-    "ciokorea.com", "itworld.co.kr", "boho.or.kr", "yna.co.kr",
+    "ciokorea.com", "itworld.co.kr", "boho.or.kr",
     "hankyung.com", "fnnews.com", "mt.co.kr", "heraldk.com",
-    "inews24.com", "ytn.co.kr", "sbs.co.kr", "mk.co.kr",
+    "inews24.com", "ytn.co.kr", "sbs.co.kr",
 ]
 
 THEMES = [
@@ -93,6 +93,33 @@ def build_user_message(now):
     )
 
 
+def _create(client, tool, messages):
+    """API 호출. 'domains are not accessible' 오류가 나면 그 도메인을 제외하고 다시 시도한다."""
+    import anthropic
+
+    for _ in range(3):
+        try:
+            return client.messages.create(
+                model=MODEL,
+                max_tokens=6000,
+                system=SYSTEM_PROMPT,
+                tools=[tool],
+                messages=messages,
+            )
+        except anthropic.BadRequestError as e:
+            m = re.search(r"not accessible to our user agent:\s*\[(.*?)\]", str(e))
+            if not m or "allowed_domains" not in tool:
+                raise
+            bad = set(re.findall(r"'([^']+)'", m.group(1)))
+            left = [d for d in tool["allowed_domains"] if d not in bad]
+            print(f"::warning::접근 불가 도메인을 제외하고 다시 시도: {sorted(bad)}")
+            if left:
+                tool["allowed_domains"] = left
+            else:
+                del tool["allowed_domains"]
+    raise RuntimeError("도메인 제한을 조정한 뒤에도 요청이 실패했습니다.")
+
+
 def call_claude(now):
     import anthropic
 
@@ -115,13 +142,7 @@ def call_claude(now):
     messages = [{"role": "user", "content": build_user_message(now)}]
     resp = None
     for _ in range(6):  # 긴 검색 턴은 pause_turn 으로 끊길 수 있어 이어서 호출한다
-        resp = client.messages.create(
-            model=MODEL,
-            max_tokens=6000,
-            system=SYSTEM_PROMPT,
-            tools=[tool],
-            messages=messages,
-        )
+        resp = _create(client, tool, messages)
         if resp.stop_reason == "pause_turn":
             messages.append({"role": "assistant", "content": resp.content})
             continue
