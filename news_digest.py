@@ -130,6 +130,7 @@ web_search로 실제 기사를 찾아 아래 규칙대로 기사 3건을 고르�
 
 [출력 형식]
 설명 없이 <json> 태그 안에 JSON 배열 하나만 출력한다. 항목은 3개이고 형식은 다음과 같다.
+JSON 문법을 지킨다. 문자열 안에서는 큰따옴표(")를 쓰지 않고 작은따옴표(')를 쓴다. 문자열 안에서 줄을 바꾸지 않는다.
 <json>
 [
   {
@@ -262,10 +263,28 @@ def extract_json(text):
     m = re.search(r"<json>(.*?)</json>", text, re.S)
     body = m.group(1) if m else text[text.find("["): text.rfind("]") + 1]
     body = re.sub(r"^```(?:json)?\s*|\s*```$", "", body.strip())
-    items = json.loads(body)
+    items = json.loads(body, strict=False)  # strict=False: 문자열 안의 줄바꿈 같은 제어문자를 허용
     if not isinstance(items, list):
         raise ValueError("JSON 최상위가 배열이 아닙니다.")
     return items
+
+
+def repair_json(text):
+    """JSON 문법이 깨졌을 때 검색 없이 한 번만 문법을 고쳐 달라고 다시 요청한다. 내용은 바꾸지 않게 지시한다."""
+    import anthropic
+
+    client = anthropic.Anthropic()
+    m = re.search(r"<json>(.*?)(?:</json>|$)", text, re.S)
+    body = m.group(1) if m else text[text.find("["):]
+    resp = client.messages.create(
+        model=MODEL,
+        max_tokens=10000,
+        system="너는 JSON 문법 교정기다. 입력된 JSON의 내용은 한 글자도 바꾸지 않고 문법 오류만 고친다. "
+               "문자열 안의 큰따옴표는 작은따옴표로 바꾸거나 이스케이프하고, 빠진 쉼표와 닫는 괄호를 채운다. "
+               "복구할 수 없을 만큼 잘린 항목은 제외한다. 설명 없이 <json> 태그 안에 JSON 배열 하나만 출력한다.",
+        messages=[{"role": "user", "content": body}],
+    )
+    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
 
 
 def render(items, now, model):
@@ -491,11 +510,22 @@ def main():
         text = call_claude(now)
         try:
             items = extract_json(text)
-        except Exception as e:  # 파싱 실패 시 원문을 남기고 실패 처리
-            OUT_DIR.mkdir(parents=True, exist_ok=True)
-            raw_path = OUT_DIR / f"{now:%Y-%m-%d}_raw_{now:%H%M}.txt"
-            raw_path.write_text(text, encoding="utf-8")
-            sys.exit(f"JSON 파싱 실패({e}). 원문 응답을 {raw_path} 에 저장했습니다.")
+        except Exception as e:
+            # 실패한 실행은 저장 파일이 커밋되지 않으므로, 오류 위치 주변을 로그에 직접 찍어 둔다.
+            print(f"::warning::JSON 파싱 실패({e}). 문법 교정을 한 번 시도한다.")
+            pos = getattr(e, "pos", None)
+            if pos is not None:
+                m = re.search(r"<json>", text)
+                off = (m.end() if m else 0) + pos
+                print("오류 위치 주변:", repr(text[max(0, off - 150): off + 150]))
+            try:
+                items = extract_json(repair_json(text))
+                print("문법 교정 성공")
+            except Exception as e2:
+                OUT_DIR.mkdir(parents=True, exist_ok=True)
+                raw_path = OUT_DIR / f"{now:%Y-%m-%d}_raw_{now:%H%M}.txt"
+                raw_path.write_text(text, encoding="utf-8")
+                sys.exit(f"JSON 파싱 실패({e}) 후 교정도 실패({e2}). 원문 응답을 {raw_path} 에 저장했습니다.")
 
     path = unique_path(now)
     path.write_text(render(items, now, MODEL), encoding="utf-8")
